@@ -69,9 +69,14 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Fixed
 
-- Cosmos LCD account queries preserve the upstream error when the node cannot
-  decode a stored account type. Repeated reads of that account or page leave
-  the backend available for other LCD queries.
+- Cosmos LCD GET queries across modules preserve application errors and release
+  their circuit admissions when the gRPC-Gateway code matches the HTTP status.
+  A query that cannot decode a historical account can now return its original
+  error while other queries continue using that backend.
+- CometBFT and EVM HTTP requests preserve recognized JSON-RPC request
+  rejections returned with HTTP 500. ChainStream passes terminal gRPC
+  application errors back to subscribers and reserves reconnection for
+  upstream availability failures.
 
 - Ambiguous JSON parameters with repeated or case-equivalent object member
   names retain their original bytes in response-cache keys, preserving member

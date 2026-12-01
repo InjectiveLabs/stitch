@@ -30,6 +30,7 @@ func TestHistoricalHTTPFallback(t *testing.T) {
 		wantRetry  bool
 	}{
 		{"rest", types.ProtoAPI, "/cosmos/bank/v1beta1/params", 500, missingState, types.ClassByHeight, true, true},
+		{"rest retention takes precedence over 503", types.ProtoAPI, "/cosmos/bank/v1beta1/params", 503, missingState, types.ClassByHeight, true, true},
 		{"abci", types.ProtoRPC, "abci_query", 200, `{"jsonrpc":"2.0","id":7,"result":{"response":{"code":18,"log":"failed to load state at height 105504992; version does not exist"}}}`, types.ClassByHeight, true, true},
 		{"rpc_error", types.ProtoRPC, "abci_query", 200, `{"jsonrpc":"2.0","id":7,"error":{"message":"internal error","data":"failed to load state at height 105504992; version does not exist"}}`, types.ClassByHeight, true, true},
 		{"unrelated_error", types.ProtoAPI, "query", 500, `{"code":2,"message":"permission denied"}`, types.ClassByHeight, true, false},

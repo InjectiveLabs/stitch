@@ -183,7 +183,13 @@ func (f *HTTP) Forward(w http.ResponseWriter, r *http.Request, key types.RouteKe
 			continue
 		}
 
-		missing, accountDecodeError := inspectQueryError(resp, key)
+		missing, neutral := inspectQueryError(resp, key)
+		if r.Context().Err() != nil {
+			cancel()
+			_ = resp.Body.Close()
+			f.circuit.Release(b.Name, key.Protocol)
+			return
+		}
 		if missing != nil {
 			lastHistorical = missing
 			lastErr = fmt.Errorf("historical state unavailable on %s", b.Name)
@@ -249,7 +255,7 @@ func (f *HTTP) Forward(w http.ResponseWriter, r *http.Request, key types.RouteKe
 			// cancellation and MaxAttempts. No bytes have left the buffer.
 			continue
 		}
-		if accountDecodeError {
+		if neutral {
 			f.circuit.Release(b.Name, key.Protocol)
 		} else {
 			f.circuit.Record(b.Name, key.Protocol, resp.StatusCode < 500)

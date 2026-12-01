@@ -17,10 +17,30 @@ import (
 
 // broadcastResult collects the per-candidate outcome of one Broadcast.
 type broadcastResult struct {
-	backend string
-	resp    *http.Response
-	body    []byte
-	err     error
+	backend         string
+	resp            *http.Response
+	body            []byte
+	err             error
+	requestRejected bool
+}
+
+func (res *broadcastResult) relay(w http.ResponseWriter) {
+	copyHeaders(w.Header(), res.resp.Header)
+	w.WriteHeader(res.resp.StatusCode)
+	_, _ = w.Write(res.body)
+}
+
+// Called after every possible winner has finished. A backend's complete
+// request error is more useful to the caller than a synthesized gateway error.
+func relayRequestRejection(w http.ResponseWriter, key types.RouteKey, failures []broadcastResult) bool {
+	for _, res := range failures {
+		if res.requestRejected {
+			res.relay(w)
+			metrics.RequestsTotal.WithLabelValues(string(key.Protocol), key.Class.String(), res.backend, "5xx").Inc()
+			return true
+		}
+	}
+	return false
 }
 
 // Broadcast fans the request out to every healthy candidate in parallel
@@ -69,7 +89,7 @@ func (f *HTTP) Broadcast(w http.ResponseWriter, r *http.Request, key types.Route
 		}
 		dispatched++
 		go func(b *backend.Backend, ep string) {
-			resCh <- f.broadcastOne(ctx, r, ep, b.Name, bodyBytes)
+			resCh <- f.broadcastOne(ctx, r, ep, b.Name, bodyBytes, key.Protocol)
 		}(b, ep)
 	}
 
@@ -91,12 +111,9 @@ func (f *HTTP) Broadcast(w http.ResponseWriter, r *http.Request, key types.Route
 			break
 		}
 		failures = append(failures, res)
-		// A leg cancelled before any winner exists means the CLIENT went
-		// away; that indicts nobody. Release the admission instead of
-		// recording a failure — the same convention drainResults applies
-		// to post-winner losers. Deadline expiry is NOT cancellation: a
-		// timed-out leg still debits its backend below.
-		if releaseOnCancel(r.Context(), ctx, res.err) {
+		// A request rejection or client disconnect is neutral. A leg
+		// that times out still debits its backend.
+		if res.requestRejected || releaseOnCancel(r.Context(), ctx, res.err) {
 			f.circuit.Release(res.backend, key.Protocol)
 		} else {
 			f.circuit.Record(res.backend, key.Protocol, false)
@@ -104,6 +121,10 @@ func (f *HTTP) Broadcast(w http.ResponseWriter, r *http.Request, key types.Route
 	}
 
 	if winner == nil {
+		if relayRequestRejection(w, key, failures) {
+			metrics.BroadcastFanout.WithLabelValues("request_rejected").Inc()
+			return
+		}
 		// Total failure — pick the most informative error to report.
 		report := pickErrReport(failures)
 		writeJSONError(w, http.StatusBadGateway, report)
@@ -118,9 +139,7 @@ func (f *HTTP) Broadcast(w http.ResponseWriter, r *http.Request, key types.Route
 
 	// Success!
 	cancel()
-	copyHeaders(w.Header(), winner.resp.Header)
-	w.WriteHeader(winner.resp.StatusCode)
-	_, _ = w.Write(winner.body)
+	winner.relay(w)
 	if len(failures) == 0 {
 		metrics.BroadcastFanout.WithLabelValues("success").Inc()
 	} else {
@@ -132,7 +151,7 @@ func (f *HTTP) Broadcast(w http.ResponseWriter, r *http.Request, key types.Route
 // broadcastOne sends one upstream request and reads the body. The body
 // read happens here so the response can be safely closed before the
 // channel send.
-func (f *HTTP) broadcastOne(ctx context.Context, orig *http.Request, ep, backendName string, body []byte) broadcastResult {
+func (f *HTTP) broadcastOne(ctx context.Context, orig *http.Request, ep, backendName string, body []byte, p types.Protocol) broadcastResult {
 	out := broadcastResult{backend: backendName}
 
 	url, err := buildUpstreamURL(ep, orig.URL.Path, orig.URL.RawQuery)
@@ -164,6 +183,7 @@ func (f *HTTP) broadcastOne(ctx context.Context, orig *http.Request, ep, backend
 	}
 	out.resp = resp
 	out.body = bodyBytes
+	out.requestRejected = isRPCRequestRejection(p, resp.StatusCode, bodyBytes)
 	return out
 }
 
@@ -179,7 +199,7 @@ func (f *HTTP) drainResults(resCh <-chan broadcastResult, n int, p types.Protoco
 		res := <-resCh
 		switch {
 		case errors.Is(res.err, errHedgeLegSkipped):
-		case errors.Is(res.err, context.Canceled):
+		case res.requestRejected || errors.Is(res.err, context.Canceled):
 			f.circuit.Release(res.backend, p)
 		case res.err != nil || (res.resp != nil && res.resp.StatusCode >= 500):
 			f.circuit.Record(res.backend, p, false)

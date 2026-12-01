@@ -14,6 +14,8 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/wrapperspb"
 
 	"github.com/InjectiveLabs/stitch/internal/backend"
 	"github.com/InjectiveLabs/stitch/internal/circuit"
@@ -37,6 +39,7 @@ type mockChainStream struct {
 	lis      net.Listener
 	conns    atomic.Int64
 	sentN    atomic.Int64
+	finish   chan error
 
 	mu        sync.Mutex
 	wsStreams []grpc.ServerStream // opened streams; killed on Kill()
@@ -49,8 +52,9 @@ func newMockChainStream(t *testing.T, name string, emitFrom, emitN uint64) *mock
 		t.Fatal(err)
 	}
 	m := &mockChainStream{
-		name: name,
-		lis:  lis,
+		name:   name,
+		lis:    lis,
+		finish: make(chan error, 1),
 	}
 	m.emitFrom.Store(emitFrom)
 	m.emitN.Store(emitN)
@@ -92,9 +96,12 @@ func (m *mockChainStream) handler(_ any, ss grpc.ServerStream) error {
 		m.sentN.Add(1)
 		time.Sleep(2 * time.Millisecond)
 	}
-	// Park until ctx ends — keeps the stream open for resume tests.
-	<-ss.Context().Done()
-	return ss.Context().Err()
+	select {
+	case err := <-m.finish:
+		return err
+	case <-ss.Context().Done():
+		return ss.Context().Err()
+	}
 }
 
 // rig wires two mock backends behind a stitch chainstream listener.
@@ -301,16 +308,12 @@ func TestChainStreamRejectsNonStreamMethod(t *testing.T) {
 	}
 }
 
-func TestChainStreamReturnsCleanEOF(t *testing.T) {
+func TestChainStreamDoesNotReplayDuplicateHeight(t *testing.T) {
 	primary := newMockChainStream(t, "primary", 10, 2)
 	fallback := newMockChainStream(t, "fallback", 10, 2)
 	r := setupRig(t, primary, fallback)
 	defer r.close()
 
-	// Convert primary's handler so it returns clean EOF after 2 sends.
-	// We achieve this by closing the stream via Kill once the test has
-	// drained both heights — but the mock currently parks. For a true
-	// EOF, kill primary AFTER drain; the fallback then takes over.
 	conn, cs := dialClient(t, r.front.Addr())
 	defer conn.Close()
 	sendRequest(t, cs)
@@ -329,8 +332,7 @@ func TestChainStreamReturnsCleanEOF(t *testing.T) {
 	// blocks on RecvMsg until ctx cancellation. The client recv times out
 	// or the test ends.
 	//
-	// Instead of asserting EOF (which the mock doesn't model cleanly),
-	// verify no malformed frames sneak through with a short read deadline.
+	// Verify no duplicate frames sneak through with a short read deadline.
 	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
 	defer cancel()
 	done := make(chan error, 1)
@@ -346,6 +348,104 @@ func TestChainStreamReturnsCleanEOF(t *testing.T) {
 		}
 	case <-ctx.Done():
 		// Timed out — fine; nothing got through, dedup worked.
+	}
+}
+
+func TestChainStreamTerminalUpstreamStatus(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		code   codes.Code
+		frames uint64
+	}{
+		{"clean EOF", codes.OK, 1},
+		{"request rejected", codes.InvalidArgument, 0},
+		{"application error after data", codes.Internal, 1},
+		{"upstream canceled", codes.Canceled, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			primary := newMockChainStream(t, "primary", 1, tc.frames)
+			fallback := newMockChainStream(t, "fallback", 2, 0)
+			fallback.finish <- nil
+			want := status.New(tc.code, "")
+			if tc.code != codes.OK {
+				var err error
+				want, err = status.New(tc.code, "stream filter rejected").WithDetails(wrapperspb.String("upstream detail"))
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			primary.finish <- want.Err()
+			r := setupRig(t, primary, fallback)
+			defer r.close()
+
+			// Admit a half-open canary to distinguish an application status
+			// (release) from either transport failure or successful completion.
+			cm := r.front.dir.circuit
+			cm.Record("primary", types.ProtoChainStream, false)
+			cm.Record("primary", types.ProtoChainStream, false)
+			time.Sleep(110 * time.Millisecond)
+
+			conn, cs := dialClient(t, r.front.Addr())
+			defer conn.Close()
+			sendRequest(t, cs)
+			for i := uint64(0); i < tc.frames; i++ {
+				if _, err := recvHeight(t, cs); err != nil {
+					t.Fatal(err)
+				}
+			}
+			_, err := recvHeight(t, cs)
+			expectedState := circuit.StateHalfOpen
+			if tc.code == codes.OK {
+				if !errors.Is(err, io.EOF) {
+					t.Fatalf("expected clean EOF, got %v", err)
+				}
+				expectedState = circuit.StateClosed
+			} else if !proto.Equal(status.Convert(err).Proto(), want.Proto()) {
+				t.Fatalf("got status %v, want %v", status.Convert(err).Proto(), want.Proto())
+			}
+			if primary.conns.Load() != 1 || fallback.conns.Load() != 0 {
+				t.Fatalf("unexpected attempts: primary %d, fallback %d", primary.conns.Load(), fallback.conns.Load())
+			}
+			if got := cm.State("primary", types.ProtoChainStream); got != expectedState || !cm.Allow("primary", types.ProtoChainStream) {
+				t.Fatalf("expected available %s circuit, got %s", expectedState, got)
+			}
+		})
+	}
+}
+
+func TestChainStreamUpstreamLossAttribution(t *testing.T) {
+	canceled, cancel := context.WithCancel(context.Background())
+	cancel()
+	expired, stop := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer stop()
+	for _, err := range []error{io.ErrUnexpectedEOF, status.Error(codes.DeadlineExceeded, "upstream timeout"), status.Error(codes.Unavailable, "connection lost")} {
+		if got := attributeErr(context.Background(), err); got != errUpstreamGone {
+			t.Errorf("upstream %v: got %v", err, got)
+		}
+		for _, ctx := range []context.Context{canceled, expired} {
+			if got := attributeErr(ctx, err); got != errClientGone {
+				t.Errorf("client %v with upstream %v: got %v", ctx.Err(), err, got)
+			}
+		}
+	}
+}
+
+func TestChainStreamResumesAfterUpstreamDeadline(t *testing.T) {
+	primary := newMockChainStream(t, "primary", 1, 0)
+	primary.finish <- status.Error(codes.DeadlineExceeded, "upstream deadline")
+	fallback := newMockChainStream(t, "fallback", 10, 1)
+	r := setupRig(t, primary, fallback)
+	defer r.close()
+	// One additional availability failure trips this breaker's two-sample window.
+	r.front.dir.circuit.Record("primary", types.ProtoChainStream, false)
+	conn, stream := dialClient(t, r.front.Addr())
+	defer conn.Close()
+	sendRequest(t, stream)
+	if height, err := recvHeight(t, stream); err != nil || height != 10 {
+		t.Fatalf("fallback returned height %d, err %v", height, err)
+	}
+	if got := r.front.dir.circuit.State("primary", types.ProtoChainStream); got != circuit.StateOpen {
+		t.Fatalf("expected failed primary circuit, got %s", got)
 	}
 }
 
@@ -541,7 +641,3 @@ func equalUint64(a, b []uint64) bool {
 	}
 	return true
 }
-
-// silence unused-import linter when iterating tests
-var _ = errors.Is
-var _ io.Reader = (*net.TCPConn)(nil)

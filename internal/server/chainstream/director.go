@@ -119,6 +119,9 @@ func (d *Director) handle(ss grpc.ServerStream) error {
 
 		backend, conn := d.pickConn(ctx, lastFailed)
 		if conn == nil {
+			if ctx.Err() != nil {
+				return nil
+			}
 			lastErr = errors.New("no eligible backend")
 			break
 		}
@@ -151,11 +154,10 @@ func (d *Director) handle(ss grpc.ServerStream) error {
 			)
 			continue
 		default:
-			d.circuit.Record(backend, types.ProtoChainStream, false)
-			lastErr = err
-			lastFailed = backend
-			delay = d.nextBackoff(delay)
-			continue
+			// A definitive application status ends the subscription. Preserve
+			// its protobuf details and free any half-open canary for the next call.
+			d.circuit.Release(backend, types.ProtoChainStream)
+			return err
 		}
 	}
 
@@ -167,9 +169,8 @@ func (d *Director) handle(ss grpc.ServerStream) error {
 }
 
 // runOnce performs one (open upstream → replay request → forward
-// responses) cycle. Returns errClientGone, errUpstreamGone, or nil for
-// clean upstream EOF. It never touches the circuit — handle owns the
-// resolution of the admission pickConn claimed.
+// responses) cycle. Client loss and retryable upstream loss are sentinels;
+// other errors are terminal upstream statuses. Clean upstream EOF returns nil.
 func (d *Director) runOnce(
 	ctx context.Context,
 	ss grpc.ServerStream,
@@ -191,14 +192,16 @@ func (d *Director) runOnce(
 		ClientStreams: false,
 	}, method, grpc.ForceCodec(rawCodec{}))
 	if err != nil {
-		return attributeErr(ctx)
+		return attributeErr(ctx, err)
 	}
 
-	if err := clientStream.SendMsg(&req); err != nil {
-		return attributeErr(ctx)
+	// SendMsg can report EOF when the server has already finished. RecvMsg
+	// supplies the final status (including a trailers-only application error).
+	if err := clientStream.SendMsg(&req); err != nil && !errors.Is(err, io.EOF) {
+		return attributeErr(ctx, err)
 	}
 	if err := clientStream.CloseSend(); err != nil {
-		return attributeErr(ctx)
+		return attributeErr(ctx, err)
 	}
 
 	// Forward server-streamed responses with cursor dedup.
@@ -207,12 +210,15 @@ func (d *Director) runOnce(
 		var resp RawMessage
 		if err := clientStream.RecvMsg(&resp); err != nil {
 			if errors.Is(err, io.EOF) {
+				if ctx.Err() != nil {
+					return errClientGone
+				}
 				log.FromCtx(ctx).Debug("chainstream: upstream EOF",
 					"backend", backend, "forwarded", forwarded, "dropped", dropped,
 				)
 				return nil
 			}
-			return attributeErr(ctx)
+			return attributeErr(ctx, err)
 		}
 
 		height, ok := subscription.ExtractStreamResponseHeight(resp.Bytes)
@@ -273,6 +279,10 @@ func (d *Director) pickConn(ctx context.Context, avoid string) (string, *grpc.Cl
 		}
 		conn, err := d.pool.Conn(ctx, b.Name, pool.CleanAddr(ep))
 		if err != nil {
+			if ctx.Err() != nil {
+				d.circuit.Release(b.Name, types.ProtoChainStream)
+				return "", nil
+			}
 			d.circuit.Record(b.Name, types.ProtoChainStream, false)
 			continue
 		}
@@ -288,20 +298,17 @@ var (
 	errUpstreamGone = errors.New("chainstream: upstream gone")
 )
 
-// attributeErr classifies a failed upstream operation: when the
-// server-stream ctx is already done, the client vanished and the failure
-// indicts nobody (errClientGone → admission released); otherwise the
-// upstream is at fault (errUpstreamGone → failure recorded, resume).
-// Note: this deliberately differs from cosmos_grpc/handler.go — for a
-// long-lived flowing stream, the client's deadline expiring is client
-// policy (the stream lived as long as the client wanted), not backend
-// failure, so ctx-done for any cause (Canceled or DeadlineExceeded)
-// maps to client-gone here.
-func attributeErr(ctx context.Context) error {
+// A client may set a lifetime for its subscription. Its cancellation or
+// deadline takes precedence over any transport error produced during teardown.
+func attributeErr(ctx context.Context, err error) error {
 	if ctx.Err() != nil {
 		return errClientGone
 	}
-	return errUpstreamGone
+	st, ok := status.FromError(err)
+	if !ok || st.Code() == codes.Unavailable || st.Code() == codes.DeadlineExceeded {
+		return errUpstreamGone
+	}
+	return err
 }
 
 // nextBackoff doubles the previous delay (or starts at baseBackoff), then
