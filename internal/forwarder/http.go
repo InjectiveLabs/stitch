@@ -183,7 +183,14 @@ func (f *HTTP) Forward(w http.ResponseWriter, r *http.Request, key types.RouteKe
 			continue
 		}
 
-		if missing := historicalError(resp, key); missing != nil {
+		missing, neutral := inspectQueryError(resp, key)
+		if r.Context().Err() != nil {
+			cancel()
+			_ = resp.Body.Close()
+			f.circuit.Release(b.Name, key.Protocol)
+			return
+		}
+		if missing != nil {
 			lastHistorical = missing
 			lastErr = fmt.Errorf("historical state unavailable on %s", b.Name)
 			_ = resp.Body.Close()
@@ -201,11 +208,6 @@ func (f *HTTP) Forward(w http.ResponseWriter, r *http.Request, key types.RouteKe
 			metrics.FailoverAttempts.WithLabelValues(b.Name, "next", "5xx").Inc()
 			continue
 		}
-
-		// Pass-through. A non-retryable 5xx (e.g. a plain 500) is relayed
-		// as-is but still indicts the backend: never credit it as a
-		// circuit success.
-		upstreamOK := resp.StatusCode < 500
 
 		copyHeaders(w.Header(), resp.Header)
 		w.WriteHeader(resp.StatusCode)
@@ -253,21 +255,18 @@ func (f *HTTP) Forward(w http.ResponseWriter, r *http.Request, key types.RouteKe
 			// cancellation and MaxAttempts. No bytes have left the buffer.
 			continue
 		}
+		if neutral {
+			f.circuit.Release(b.Name, key.Protocol)
+		} else {
+			f.circuit.Record(b.Name, key.Protocol, resp.StatusCode < 500)
+		}
 		if copyErr != nil {
-			// Only the client-side write failed; the upstream served fine.
-			// Don't blame the backend — but the request still terminated
-			// through it, so count it in the primary traffic metrics.
-			f.circuit.Record(b.Name, key.Protocol, upstreamOK)
-			metrics.RequestsTotal.WithLabelValues(string(key.Protocol), key.Class.String(), b.Name, statusBucket(resp.StatusCode)).Inc()
-			metrics.RequestDuration.WithLabelValues(string(key.Protocol), key.Class.String(), b.Name).Observe(dur.Seconds())
 			log.FromCtx(r.Context()).Debug("client write failed mid-relay",
 				"backend", b.Name,
 				"err", log.ErrorMessage(copyErr),
 			)
-			return
 		}
 
-		f.circuit.Record(b.Name, key.Protocol, upstreamOK)
 		metrics.RequestsTotal.WithLabelValues(string(key.Protocol), key.Class.String(), b.Name, statusBucket(resp.StatusCode)).Inc()
 		metrics.RequestDuration.WithLabelValues(string(key.Protocol), key.Class.String(), b.Name).Observe(dur.Seconds())
 		return

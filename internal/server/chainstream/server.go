@@ -6,7 +6,7 @@
 //   - Accepts any service/method matching /injective.stream.v*.Stream*.
 //   - Reads the client's StreamRequest as opaque bytes (raw codec).
 //   - Loops over selector candidates, dialing each and replaying the
-//     StreamRequest after every upstream failure.
+//     StreamRequest after retryable upstream failures.
 //   - For each StreamResponse, extracts block_height (proto field 1) via
 //     protowire and drops responses with height ≤ cursor — the client
 //     sees a continuous monotonic stream.

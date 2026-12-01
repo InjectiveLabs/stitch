@@ -30,6 +30,7 @@ func TestHistoricalHTTPFallback(t *testing.T) {
 		wantRetry  bool
 	}{
 		{"rest", types.ProtoAPI, "/cosmos/bank/v1beta1/params", 500, missingState, types.ClassByHeight, true, true},
+		{"rest retention takes precedence over 503", types.ProtoAPI, "/cosmos/bank/v1beta1/params", 503, missingState, types.ClassByHeight, true, true},
 		{"abci", types.ProtoRPC, "abci_query", 200, `{"jsonrpc":"2.0","id":7,"result":{"response":{"code":18,"log":"failed to load state at height 105504992; version does not exist"}}}`, types.ClassByHeight, true, true},
 		{"rpc_error", types.ProtoRPC, "abci_query", 200, `{"jsonrpc":"2.0","id":7,"error":{"message":"internal error","data":"failed to load state at height 105504992; version does not exist"}}`, types.ClassByHeight, true, true},
 		{"unrelated_error", types.ProtoAPI, "query", 500, `{"code":2,"message":"permission denied"}`, types.ClassByHeight, true, false},
@@ -37,7 +38,7 @@ func TestHistoricalHTTPFallback(t *testing.T) {
 		{"write", types.ProtoAPI, "write", 500, missingState, types.ClassByHeight, false, false},
 		{"evm", types.ProtoEthRPC, "eth_call", 500, missingState, types.ClassByHeight, true, false},
 		{"unstructured", types.ProtoAPI, "query", 500, "failed to load state; version does not exist", types.ClassByHeight, true, false},
-		{"oversize", types.ProtoAPI, "query", 500, missingState + strings.Repeat(" ", maxHistoricalErrorBytes), types.ClassByHeight, true, false},
+		{"oversize", types.ProtoAPI, "query", 500, missingState + strings.Repeat(" ", maxQueryErrorBytes), types.ClassByHeight, true, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			bad := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -109,7 +110,7 @@ func TestHistoricalPeekPreservesReadFailure(t *testing.T) {
 	want := errors.New("upstream truncated")
 	resp := &http.Response{StatusCode: 500, Body: io.NopCloser(io.MultiReader(bytes.NewBufferString("partial"), failedRead{want}))}
 	h := int64(1)
-	if historicalError(resp, types.RouteKey{Protocol: types.ProtoAPI, Class: types.ClassByHeight, Height: &h, Idempotent: true}) != nil {
+	if missing, neutral := inspectQueryError(resp, types.RouteKey{Protocol: types.ProtoAPI, Class: types.ClassByHeight, Height: &h, Idempotent: true}); missing != nil || neutral {
 		t.Fatal("partial body classified")
 	}
 	body, err := io.ReadAll(resp.Body)

@@ -99,7 +99,7 @@ func (f *HTTP) Hedge(w http.ResponseWriter, r *http.Request, key types.RouteKey)
 
 	// Primary fires immediately; its admission is already held.
 	go func() {
-		resCh <- f.broadcastOne(ctx, r, primaryEp, primary.Name, bodyBytes)
+		resCh <- f.broadcastOne(ctx, r, primaryEp, primary.Name, bodyBytes, key.Protocol)
 	}()
 
 	// Secondary fires after HedgeAfter, unless the race ends first or the
@@ -115,7 +115,7 @@ func (f *HTTP) Hedge(w http.ResponseWriter, r *http.Request, key types.RouteKey)
 			resCh <- broadcastResult{err: errHedgeLegSkipped}
 			return
 		}
-		resCh <- f.broadcastOne(ctx, r, secondaryEp, secondary.Name, bodyBytes)
+		resCh <- f.broadcastOne(ctx, r, secondaryEp, secondary.Name, bodyBytes, key.Protocol)
 	}()
 
 	// Wait for first success (or both legs resolved).
@@ -130,9 +130,7 @@ func (f *HTTP) Hedge(w http.ResponseWriter, r *http.Request, key types.RouteKey)
 				idx = "1"
 			}
 			metrics.HedgeWins.WithLabelValues(key.Method, idx).Inc()
-			copyHeaders(w.Header(), res.resp.Header)
-			w.WriteHeader(res.resp.StatusCode)
-			_, _ = w.Write(res.body)
+			res.relay(w)
 			// Drain the loser asynchronously so its admission is resolved.
 			go f.drainResults(resCh, 1-i, key.Protocol)
 			return
@@ -142,15 +140,18 @@ func (f *HTTP) Hedge(w http.ResponseWriter, r *http.Request, key types.RouteKey)
 			continue
 		}
 		failures = append(failures, res)
-		if releaseOnCancel(r.Context(), ctx, res.err) {
-			// Cancelled mid-flight: the outcome says nothing about the
-			// backend, so free the admission claimed at dispatch.
+		if res.requestRejected || releaseOnCancel(r.Context(), ctx, res.err) {
+			// Neither a request rejection nor a client cancellation
+			// measures whether this backend can serve other requests.
 			f.circuit.Release(res.backend, key.Protocol)
 		} else {
 			f.circuit.Record(res.backend, key.Protocol, false)
 		}
 	}
 
+	if relayRequestRejection(w, key, failures) {
+		return
+	}
 	secondaryName := "-"
 	if secondary != nil {
 		secondaryName = secondary.Name

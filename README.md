@@ -344,6 +344,30 @@ half-open state frees the probe slot so another call can test recovery. Debug
 outcome logs include the request ID, backend, method, status, route class, and
 height; request payloads and upstream error messages are omitted.
 
+#### Cosmos LCD query circuit outcomes
+
+LCD GET queries across all modules apply the gRPC policy to complete JSON
+error responses up to 64 KiB. Stitch checks that the numeric gRPC code matches
+the gateway's HTTP status and that the response includes an error message.
+For example, an SDK query can report `Unknown` or `Internal` as HTTP 500,
+and an unsupported method can report `Unimplemented` as HTTP 501. Stitch
+returns these responses intact and releases the circuit admission.
+Availability errors such as `Unavailable` (503) and `DeadlineExceeded`
+(504) count against the backend and can trigger failover. Historical reads
+still try an overlapping backend when the node reports a known missing state
+version. Unrecognized 5xx responses and upstream transport failures count
+against the circuit.
+
+CometBFT and EVM HTTP endpoints can also return HTTP 500 for a JSON-RPC
+parse error, invalid request, unknown method, or invalid parameters. Stitch
+recognizes those codes in a complete JSON-RPC error and preserves the
+response. EVM execution reverts (code 3) use the same handling. Hedged or
+broadcast calls can still return a successful response from another backend.
+
+ChainStream returns an upstream gRPC application status and its details to
+the subscriber. Connection loss, upstream deadlines, and `Unavailable`
+continue to trigger stream recovery.
+
 ### Subscription resume
 
 Send `eth_subscribe` and `eth_unsubscribe` as individual WebSocket requests.

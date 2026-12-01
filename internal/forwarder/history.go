@@ -5,12 +5,17 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"slices"
+	"strconv"
+	"strings"
+
+	"google.golang.org/grpc/codes"
 
 	"github.com/InjectiveLabs/stitch/internal/history"
 	"github.com/InjectiveLabs/stitch/internal/types"
 )
 
-const maxHistoricalErrorBytes = 64 * 1024
+const maxQueryErrorBytes = 64 * 1024
 
 type retainedResponse struct {
 	status int
@@ -27,31 +32,46 @@ type failedRead struct{ err error }
 
 func (r failedRead) Read([]byte) (int, error) { return 0, r.err }
 
-// historicalError peeks only at bounded, structured Cosmos/Comet errors. It
-// restores every byte for the normal relay, including over-limit responses.
-func historicalError(resp *http.Response, key types.RouteKey) *retainedResponse {
-	if !key.Idempotent || key.Class != types.ClassByHeight || key.HeightOrZero() <= 0 {
-		return nil
+// inspectQueryError distinguishes retryable historical retention failures from
+// application errors that should be relayed with a neutral circuit outcome.
+func inspectQueryError(resp *http.Response, key types.RouteKey) (missingState *retainedResponse, neutral bool) {
+	historical := key.Idempotent && key.Class == types.ClassByHeight && key.HeightOrZero() > 0
+	lcdQuery := key.Protocol == types.ProtoAPI && key.Idempotent &&
+		(len(neutralLCDCodes[resp.StatusCode]) > 0 || (historical && resp.StatusCode >= 400))
+	historicalRPC := key.Protocol == types.ProtoRPC && historical
+	rpcError := (key.Protocol == types.ProtoRPC || key.Protocol == types.ProtoEthRPC) && resp.StatusCode == http.StatusInternalServerError
+	if !lcdQuery && !historicalRPC && !rpcError {
+		return nil, false
 	}
-	if key.Protocol != types.ProtoAPI && key.Protocol != types.ProtoRPC {
-		return nil
+	body := peekQueryErrorBody(resp)
+	if body == nil {
+		return nil, false
 	}
-	if key.Protocol == types.ProtoAPI && resp.StatusCode < 400 {
-		return nil
+	var missing bool
+	if lcdQuery {
+		var envelope struct {
+			Code    json.RawMessage `json:"code"`
+			Message string          `json:"message"`
+		}
+		if json.Unmarshal(body, &envelope) != nil {
+			return nil, false
+		}
+		missing = historical && nonzeroCode(envelope.Code) && history.Unavailable(envelope.Message)
+		if !missing {
+			return nil, neutralLCDStatus(resp.StatusCode, envelope.Code, envelope.Message)
+		}
+	} else if historicalRPC {
+		missing = missingRPCState(key.Method, body)
 	}
-	original := resp.Body
-	body, err := io.ReadAll(io.LimitReader(original, maxHistoricalErrorBytes+1))
-	resp.Body = &replayBody{Reader: io.MultiReader(bytes.NewReader(body), original), Closer: original}
-	if err != nil {
-		resp.Body = &replayBody{Reader: io.MultiReader(bytes.NewReader(body), failedRead{err}), Closer: original}
+	if missing {
+		return &retainedResponse{status: resp.StatusCode, header: resp.Header.Clone(), body: body}, false
 	}
-	if err != nil || len(body) > maxHistoricalErrorBytes {
-		return nil
-	}
+	return nil, rpcError && isRPCRequestRejection(key.Protocol, resp.StatusCode, body)
+}
+
+func missingRPCState(method string, body []byte) bool {
 	var envelope struct {
-		Code    json.RawMessage `json:"code"`
-		Message string          `json:"message"`
-		Error   *struct {
+		Error *struct {
 			Message string `json:"message"`
 			Data    string `json:"data"`
 		} `json:"error"`
@@ -63,20 +83,51 @@ func historicalError(resp *http.Response, key types.RouteKey) *retainedResponse 
 		} `json:"result"`
 	}
 	if json.Unmarshal(body, &envelope) != nil {
+		return false
+	}
+	if envelope.Error != nil {
+		return history.Unavailable(envelope.Error.Message + " " + envelope.Error.Data)
+	}
+	return method == "abci_query" && nonzeroCode(envelope.Result.Response.Code) && history.Unavailable(envelope.Result.Response.Log)
+}
+
+// peekQueryErrorBody returns a complete bounded response for inspection. The
+// subsequent relay sees the original bytes and any upstream read error.
+func peekQueryErrorBody(resp *http.Response) []byte {
+	original := resp.Body
+	body, err := io.ReadAll(io.LimitReader(original, maxQueryErrorBytes+1))
+	var rest io.Reader = original
+	if err != nil {
+		rest = failedRead{err}
+	}
+	resp.Body = &replayBody{Reader: io.MultiReader(bytes.NewReader(body), rest), Closer: original}
+	if err != nil || len(body) > maxQueryErrorBytes {
 		return nil
 	}
-	missing := false
-	if key.Protocol == types.ProtoAPI {
-		missing = nonzeroCode(envelope.Code) && history.Unavailable(envelope.Message)
-	} else if envelope.Error != nil {
-		missing = history.Unavailable(envelope.Error.Message + " " + envelope.Error.Data)
-	} else if key.Method == "abci_query" {
-		missing = nonzeroCode(envelope.Result.Response.Code) && history.Unavailable(envelope.Result.Response.Log)
+	return body
+}
+
+// Match the gRPC-Gateway HTTP mapping for statuses the native Cosmos gRPC
+// circuit treats as neutral. Unavailable and DeadlineExceeded are failures.
+var neutralLCDCodes = map[int][]codes.Code{
+	http.StatusBadRequest:          {codes.InvalidArgument, codes.FailedPrecondition, codes.OutOfRange},
+	http.StatusUnauthorized:        {codes.Unauthenticated},
+	http.StatusForbidden:           {codes.PermissionDenied},
+	http.StatusNotFound:            {codes.NotFound},
+	http.StatusRequestTimeout:      {codes.Canceled}, // gRPC-Gateway v1
+	http.StatusConflict:            {codes.AlreadyExists, codes.Aborted},
+	http.StatusTooManyRequests:     {codes.ResourceExhausted},
+	499:                            {codes.Canceled}, // gRPC-Gateway v2
+	http.StatusInternalServerError: {codes.Unknown, codes.Internal, codes.DataLoss},
+	http.StatusNotImplemented:      {codes.Unimplemented},
+}
+
+func neutralLCDStatus(httpStatus int, rawCode json.RawMessage, message string) bool {
+	value, err := strconv.ParseUint(string(rawCode), 10, 32)
+	if err != nil || strings.TrimSpace(message) == "" {
+		return false
 	}
-	if !missing {
-		return nil
-	}
-	return &retainedResponse{status: resp.StatusCode, header: resp.Header.Clone(), body: body}
+	return slices.Contains(neutralLCDCodes[httpStatus], codes.Code(value))
 }
 
 func nonzeroCode(raw json.RawMessage) bool {

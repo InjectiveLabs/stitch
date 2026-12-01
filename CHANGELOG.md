@@ -69,6 +69,15 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Fixed
 
+- Cosmos LCD GET queries across modules preserve application errors and release
+  their circuit admissions when the gRPC-Gateway code matches the HTTP status.
+  A query that cannot decode a historical account can now return its original
+  error while other queries continue using that backend.
+- CometBFT and EVM HTTP requests preserve recognized JSON-RPC request
+  rejections returned with HTTP 500. ChainStream passes terminal gRPC
+  application errors back to subscribers and reserves reconnection for
+  upstream availability failures.
+
 - Ambiguous JSON parameters with repeated or case-equivalent object member
   names retain their original bytes in response-cache keys, preserving member
   order when upstream decoders can interpret those members differently.
