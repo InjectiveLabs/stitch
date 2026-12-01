@@ -69,6 +69,10 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Fixed
 
+- Cosmos LCD account queries preserve the upstream error when the node cannot
+  decode a stored account type. Repeated reads of that account or page leave
+  the backend available for other LCD queries.
+
 - Ambiguous JSON parameters with repeated or case-equivalent object member
   names retain their original bytes in response-cache keys, preserving member
   order when upstream decoders can interpret those members differently.

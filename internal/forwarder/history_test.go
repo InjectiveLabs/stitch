@@ -37,7 +37,7 @@ func TestHistoricalHTTPFallback(t *testing.T) {
 		{"write", types.ProtoAPI, "write", 500, missingState, types.ClassByHeight, false, false},
 		{"evm", types.ProtoEthRPC, "eth_call", 500, missingState, types.ClassByHeight, true, false},
 		{"unstructured", types.ProtoAPI, "query", 500, "failed to load state; version does not exist", types.ClassByHeight, true, false},
-		{"oversize", types.ProtoAPI, "query", 500, missingState + strings.Repeat(" ", maxHistoricalErrorBytes), types.ClassByHeight, true, false},
+		{"oversize", types.ProtoAPI, "query", 500, missingState + strings.Repeat(" ", maxQueryErrorBytes), types.ClassByHeight, true, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			bad := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -109,7 +109,7 @@ func TestHistoricalPeekPreservesReadFailure(t *testing.T) {
 	want := errors.New("upstream truncated")
 	resp := &http.Response{StatusCode: 500, Body: io.NopCloser(io.MultiReader(bytes.NewBufferString("partial"), failedRead{want}))}
 	h := int64(1)
-	if historicalError(resp, types.RouteKey{Protocol: types.ProtoAPI, Class: types.ClassByHeight, Height: &h, Idempotent: true}) != nil {
+	if missing, neutral := inspectQueryError(resp, types.RouteKey{Protocol: types.ProtoAPI, Class: types.ClassByHeight, Height: &h, Idempotent: true}); missing != nil || neutral {
 		t.Fatal("partial body classified")
 	}
 	body, err := io.ReadAll(resp.Body)
