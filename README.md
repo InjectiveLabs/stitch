@@ -73,8 +73,8 @@ where each piece is independently testable and replaceable.
   - `/injstream-ws` JSON-RPC bridge
   - admin (`/healthz`, `/readyz`, `/metrics`, `/admin/*`)
 - **Height-aware routing** with overlapping-range coverage shapes (archive,
-  bounded, open, pruned). Selector picks narrowest backend that covers the
-  request, sparing the archive for what actually needs it. Cosmos gRPC
+  bounded, open, pruned). Stitch prefers pruned nodes over open nodes
+  and balances reads across eligible peers of equal weight. Cosmos gRPC
   understands both `x-cosmos-block-height` metadata and supported request-body
   height fields.
 - **Failover** — circuit breakers per `(backend, protocol)`; transport,
@@ -212,13 +212,22 @@ The four **coverage** shapes:
 |------------|---------------------------------------------|---------------------------------|
 | `archive`  | genesis..head                               | `{ kind: archive }`             |
 | `bounded`  | closed interval `[lower, upper]`            | `{ kind: bounded, lower: 1, upper: 50000000 }` |
-| `open`     | half-open `[lower, head)`                   | `{ kind: open, lower: 50000001 }` |
+| `open`     | inclusive `[lower, head]`                   | `{ kind: open, lower: 50000001 }` |
 | `pruned`   | sliding window of last `keep` blocks        | `{ kind: pruned, keep: 100000 }` |
 
-The selector ranks eligible backends by **specificity** (narrower first),
-**health**, and **circuit state**. Within ties, higher `weight` wins. Use
-weight to bias a primary region over a DR region; use coverage shape to
-spare the archive for cold reads.
+Stitch checks protocol, coverage, health, lag, drain and circuit state before
+ranking candidates. A range request must fit entirely within a backend's
+coverage. Eligible `pruned` nodes precede `open` nodes. Coverage specificity,
+lag and `weight` still rank different weights within a tier and determine
+the positions of `bounded` and `archive` nodes.
+
+Within each tier, consecutive equal-weight peers take turns. If a node
+with a different weight ranks between them, they keep their ranked order.
+For example, two healthy open nodes starting at blocks 100 and 300 share
+first attempts equally from block 300 onward. Only the first can serve block
+299. Each Stitch replica tracks turns per protocol and eligible peer set,
+with separate turns for fallback choices. Retries, cache hits and long-lived
+connections can change the traffic totals. Broadcasts still fan out.
 
 ### Policies
 

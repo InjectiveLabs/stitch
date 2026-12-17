@@ -1,10 +1,11 @@
 // Package selector picks an ordered list of backend candidates for a given
 // route. The default RangeSelector hard-filters on health and circuit
-// state, then scores by specificity and lag.
+// state, then ranks candidates and rotates equal-weight peers.
 package selector
 
 import (
 	"sort"
+	"sync"
 
 	"github.com/InjectiveLabs/stitch/internal/backend"
 	"github.com/InjectiveLabs/stitch/internal/circuit"
@@ -40,6 +41,9 @@ type RangeSelector struct {
 	circuit  *circuit.Manager
 	weights  Weights
 	maxLag   int64
+
+	rotationMu sync.Mutex
+	turns      map[rotationKey]int
 }
 
 func NewRangeSelector(reg *backend.Registry, h *health.Registry, c *circuit.Manager, maxLag int64) *RangeSelector {
@@ -49,6 +53,7 @@ func NewRangeSelector(reg *backend.Registry, h *health.Registry, c *circuit.Mana
 		circuit:  c,
 		weights:  DefaultWeights(),
 		maxLag:   maxLag,
+		turns:    make(map[rotationKey]int),
 	}
 }
 
@@ -127,6 +132,9 @@ func (s *RangeSelector) Candidates(k types.RouteKey) []*backend.Backend {
 	out := make([]*backend.Backend, len(picks))
 	for i, p := range picks {
 		out[i] = p.b
+	}
+	if k.Class != types.ClassBroadcast && len(out) > 1 {
+		s.balance(k.Protocol, out)
 	}
 	return out
 }

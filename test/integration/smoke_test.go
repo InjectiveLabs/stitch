@@ -150,6 +150,60 @@ func TestRouteByHeightPrefersNarrowShard(t *testing.T) {
 	}
 }
 
+func TestRouteByHeightBalancesPrunedAndOpenPeers(t *testing.T) {
+	const head = 1000
+	h := health.NewRegistry()
+	var bs []*backend.Backend
+	add := func(name string, coverage backend.Coverage) *upstream {
+		u := newUpstream(name, head, nil)
+		t.Cleanup(u.Close)
+		bs = append(bs, &backend.Backend{
+			Name: name, Coverage: coverage, Weight: 100,
+			Endpoints: map[types.Protocol]string{types.ProtoRPC: u.URL()},
+		})
+		h.Update(health.Snapshot{Backend: name, Protocol: types.ProtoRPC, Healthy: true, LatestHeight: head})
+		return u
+	}
+	openA := add("open-a", backend.Coverage{Kind: backend.CovOpen, Lower: 100})
+	openB := add("open-b", backend.Coverage{Kind: backend.CovOpen, Lower: 300})
+	prunedA := add("pruned-a", backend.Coverage{Kind: backend.CovPruned, Keep: 100})
+	prunedB := add("pruned-b", backend.Coverage{Kind: backend.CovPruned, Keep: 50})
+
+	cm := circuit.NewManager(circuit.Policy{ErrorThreshold: 0.5, MinRequests: 2, OpenDuration: time.Minute})
+	sel := selector.NewRangeSelector(backend.NewRegistry(bs), h, cm, 30)
+	fwd := forwarder.NewHTTP(sel, pool.NewHTTPPool(), cm, forwarder.Policy{
+		MaxAttempts: 3, PerAttemptTimeout: 2 * time.Second,
+	})
+	handler := cmt_rpc.New("ignored", fwd).Handler()
+	read := func(height int, tier string) {
+		t.Helper()
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/block?height="+strconv.Itoa(height), nil))
+		if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"served_by":"`+tier) {
+			t.Fatalf("height %d: expected %s peer, got HTTP %d %s", height, tier, w.Code, w.Body)
+		}
+	}
+
+	// Interleave tiers so a shared rotation counter would starve one peer in each.
+	for range 20 {
+		read(975, "pruned")
+		read(500, "open")
+	}
+	for _, u := range []*upstream{prunedA, prunedB, openA, openB} {
+		if got := u.hits.Swap(0); got != 10 {
+			t.Errorf("%s served %d requests, want 10", u.name, got)
+		}
+	}
+
+	// Both pruned peers must be attempted before falling back to an open peer.
+	prunedA.dead.Store(true)
+	prunedB.dead.Store(true)
+	read(975, "open")
+	if a, b := prunedA.hits.Load(), prunedB.hits.Load(); a != 1 || b != 1 {
+		t.Errorf("pruned attempts before failover = %d, %d, want 1 each", a, b)
+	}
+}
+
 func TestRouteByHeightFallsBackToArchive(t *testing.T) {
 	rig := setup(t)
 	defer rig.close()
