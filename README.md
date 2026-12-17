@@ -221,7 +221,8 @@ coverage. Eligible `pruned` nodes precede `open` nodes. Coverage specificity,
 lag and `weight` still rank different weights within a tier and determine
 the positions of `bounded` and `archive` nodes.
 
-Within each of the `pruned` and `open` tiers, equal-weight peers take turns.
+Within each tier, consecutive equal-weight peers take turns. If a node
+with a different weight ranks between them, they keep their ranked order.
 For example, two healthy open nodes starting at blocks 100 and 300 share
 first attempts equally from block 300 onward. Only the first can serve block
 299. Each Stitch replica tracks turns per protocol and eligible peer set,

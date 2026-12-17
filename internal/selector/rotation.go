@@ -9,68 +9,85 @@ import (
 	"github.com/InjectiveLabs/stitch/internal/types"
 )
 
-type peerGroup struct {
-	kind   backend.CoverageKind
-	weight int
-}
-
 type rotationKey struct {
-	peerGroup
+	kind     backend.CoverageKind
+	weight   int
 	protocol types.Protocol
 	primary  bool
 	members  string
 }
 
 // balance works on a request-local, score-ordered list after all gates.
-// Keep bounded and archive slots intact. Within the remaining slots, try
-// pruned before open, retaining score order for different weights.
+// Only rotate consecutive peers. A differently weighted node between two
+// peers must keep its score priority relative to both of them.
 func (s *RangeSelector) balance(protocol types.Protocol, out []*backend.Backend) {
-	var pruned, open []*backend.Backend
-	for _, b := range out {
+	prunedFirst(out)
+	for i := 0; i < len(out); {
+		b := out[i]
+		kind := b.Coverage.Kind
+		if kind != backend.CovPruned && kind != backend.CovOpen {
+			i++
+			continue
+		}
+		end := i + 1
+		for end < len(out) && out[end].Coverage.Kind == kind && out[end].Weight == b.Weight {
+			end++
+		}
+		if end-i > 1 {
+			s.rotate(protocol, out[i:end], i == 0)
+		}
+		i = end
+	}
+}
+
+// prunedFirst preserves score order within each tier and leaves bounded
+// and archive slots intact. Already ordered candidates need no scratch space.
+func prunedFirst(out []*backend.Backend) {
+	firstOpen, lastPruned := len(out), -1
+	for i, b := range out {
 		switch b.Coverage.Kind {
-		case backend.CovPruned:
-			pruned = append(pruned, b)
 		case backend.CovOpen:
-			open = append(open, b)
+			firstOpen = min(firstOpen, i)
+		case backend.CovPruned:
+			lastPruned = i
 		}
 	}
-	if len(pruned)+len(open) < 2 {
+	if firstOpen >= lastPruned {
 		return
 	}
 
-	slots := make(map[peerGroup][]int)
-	for i, b := range out {
-		if b.Coverage.Kind != backend.CovPruned && b.Coverage.Kind != backend.CovOpen {
-			continue
+	span := out[firstOpen : lastPruned+1]
+	ordered := make([]*backend.Backend, 0, len(span))
+	for _, kind := range [...]backend.CoverageKind{backend.CovPruned, backend.CovOpen} {
+		for _, b := range span {
+			if b.Coverage.Kind == kind {
+				ordered = append(ordered, b)
+			}
 		}
-		if len(pruned) > 0 {
-			b, pruned = pruned[0], pruned[1:]
-		} else {
-			b, open = open[0], open[1:]
-		}
-		out[i] = b
-		g := peerGroup{b.Coverage.Kind, b.Weight}
-		slots[g] = append(slots[g], i)
 	}
+	for i, b := range span {
+		if b.Coverage.Kind == backend.CovPruned || b.Coverage.Kind == backend.CovOpen {
+			span[i], ordered = ordered[0], ordered[1:]
+		}
+	}
+}
 
-	for group, indices := range slots {
-		if len(indices) < 2 {
-			continue
-		}
-		// Lag can reorder scores on each probe. Use a stable ring so a
-		// change in score order cannot cancel a turn.
-		peers := make([]*backend.Backend, len(indices))
-		for j, i := range indices {
-			peers[j] = out[i]
-		}
-		slices.SortFunc(peers, func(a, b *backend.Backend) int { return strings.Compare(a.Name, b.Name) })
-		// Unused open fallbacks on pruned reads must not consume turns
-		// for historical reads that go directly to open nodes.
-		key := rotationKey{group, protocol, indices[0] == 0, peerNames(peers)}
-		start := s.nextTurn(key, len(peers))
-		for j, i := range indices {
-			out[i] = peers[(start+j)%len(peers)]
-		}
+func (s *RangeSelector) rotate(protocol types.Protocol, peers []*backend.Backend, primary bool) {
+	// Stable order keeps changes in lag from cancelling a turn.
+	slices.SortFunc(peers, func(a, b *backend.Backend) int { return strings.Compare(a.Name, b.Name) })
+	// Unused fallbacks must not consume turns for primary reads.
+	key := rotationKey{
+		kind:     peers[0].Coverage.Kind,
+		weight:   peers[0].Weight,
+		protocol: protocol,
+		primary:  primary,
+		members:  peerNames(peers),
+	}
+	if start := s.nextTurn(key, len(peers)); start != 0 {
+		// Rotate left in place, keeping the remaining failover order cyclic.
+		slices.Reverse(peers[:start])
+		slices.Reverse(peers[start:])
+		slices.Reverse(peers)
 	}
 }
 

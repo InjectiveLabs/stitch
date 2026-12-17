@@ -138,6 +138,51 @@ func TestRotationPreservesOtherRankings(t *testing.T) {
 	}
 }
 
+func TestRotationRespectsWeightBoundaries(t *testing.T) {
+	// At head 1000 these coverages give b, c, a scores of 1.499, 1.0485,
+	// and 0.699. Rotating a and b across c would reverse its priority.
+	for _, tc := range []struct {
+		wide, narrow backend.Coverage
+	}{
+		{backend.Coverage{Kind: backend.CovOpen, Lower: 100}, backend.Coverage{Kind: backend.CovOpen, Lower: 900}},
+		{backend.Coverage{Kind: backend.CovPruned, Keep: 901}, backend.Coverage{Kind: backend.CovPruned, Keep: 101}},
+	} {
+		t.Run(tc.wide.Kind.String(), func(t *testing.T) {
+			a := peer("a", tc.wide, 100)
+			b := peer("b", tc.narrow, 100)
+			c := peer("c", tc.wide, 150)
+			s := peerSelector(a, b, c)
+			key := types.RouteKey{Protocol: types.ProtoRPC, Class: types.ClassByHeight, Height: mkHeight(950)}
+			for range 4 {
+				if got := s.Candidates(key); !slices.Equal(got, []*backend.Backend{b, c, a}) {
+					t.Fatal("expected b, c, a in score order across the weight boundary")
+				}
+			}
+
+			// Once c leaves, a and b are adjacent and can share first attempts.
+			s.registry.Drain(c.Name)
+			first, second := s.Candidates(key), s.Candidates(key)
+			if len(first) != 2 || len(second) != 2 || first[0] == second[0] {
+				t.Fatal("expected alternating first attempts after draining c")
+			}
+		})
+	}
+}
+
+func TestPrunedFirstPreservesFixedSlots(t *testing.T) {
+	wide := peer("wide", backend.Coverage{Kind: backend.CovOpen, Lower: 100}, 100)
+	narrow := peer("narrow", backend.Coverage{Kind: backend.CovOpen, Lower: 300}, 100)
+	pruned := peer("pruned", backend.Coverage{Kind: backend.CovPruned, Keep: 90}, 100)
+	bounded := peer("bounded", backend.Coverage{Kind: backend.CovBounded, Lower: 1, Upper: 1000}, 100)
+	archive := peer("archive", backend.Coverage{Kind: backend.CovArchive}, 100)
+
+	got := []*backend.Backend{narrow, bounded, wide, archive, pruned}
+	prunedFirst(got)
+	if !slices.Equal(got, []*backend.Backend{pruned, bounded, narrow, archive, wide}) {
+		t.Fatal("expected stable tier order around bounded and archive slots")
+	}
+}
+
 func TestConcurrentRotationAcrossOverlaps(t *testing.T) {
 	a := peer("a", backend.Coverage{Kind: backend.CovOpen, Lower: 100}, 100)
 	b := peer("b", backend.Coverage{Kind: backend.CovOpen, Lower: 200}, 100)
